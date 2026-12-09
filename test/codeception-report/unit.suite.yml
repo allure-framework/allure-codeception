@@ -1,2 +1,4 @@
 
 actor: UnitTester
+# These fixtures generate Allure results. The report-check suite asserts their contents.
+report_useless_tests: false

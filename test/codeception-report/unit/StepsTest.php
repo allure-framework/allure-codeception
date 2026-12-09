@@ -16,7 +16,6 @@ final class StepsTest extends Unit
 {
     public function testNoStepsSuccess(): void
     {
-        $this->expectNotToPerformAssertions();
     }
 
     /**
@@ -41,22 +40,18 @@ final class StepsTest extends Unit
 
     public function testSingleSuccessfulStepWithTitle(): void
     {
-        $this->expectNotToPerformAssertions();
         $scenario = new Scenario($this);
         $scenario->runStep(new Comment('Step 1 name'));
     }
 
     public function testSingleSuccessfulStepWithArguments(): void
     {
-        $this->expectNotToPerformAssertions();
         $scenario = new Scenario($this);
         $scenario->runStep(new Comment('Step 1 name', ['foo' => 'bar']));
     }
 
     public function testTwoSuccessfulSteps(): void
     {
-        $this->expectNotToPerformAssertions();
-
         $scenario = new Scenario($this);
         $scenario->runStep(new Comment('Step 1 name'));
         $scenario->runStep(new Comment('Step 2 name'));
@@ -64,8 +59,6 @@ final class StepsTest extends Unit
 
     public function testTwoStepsFirstFails(): void
     {
-        $this->expectNotToPerformAssertions();
-
         $scenario = new Scenario($this);
         $scenario->runStep($this->createFailingStep('Step 1 name', 'Failure'));
         $scenario->runStep(new Comment('Step 2 name'));
@@ -73,8 +66,6 @@ final class StepsTest extends Unit
 
     public function testTwoStepsSecondFails(): void
     {
-        $this->expectNotToPerformAssertions();
-
         $scenario = new Scenario($this);
         $scenario->runStep(new Comment('Step 1 name'));
         $scenario->runStep($this->createFailingStep('Step 2 name', 'Failure'));
