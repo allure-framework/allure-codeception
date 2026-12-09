@@ -75,7 +75,9 @@ jobs:
         with:
           node-version: '20.x'
 
-      - name: Normalize ALLURE_MATRIX_ENV
+      - name: Normalize ALLURE_MATRIX_ENV on Linux and macOS
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           raw_value="${{ matrix.os }}-php-${{ matrix.php-version }}"
           value="$raw_value"
@@ -83,6 +85,14 @@ jobs:
           value="${value//\*/x}"
           echo "ALLURE_MATRIX_ENV=${value}" >> "$GITHUB_ENV"
           echo "ALLURE_TEST_DUMP_NAME=allure-results-${value}" >> "$GITHUB_ENV"
+
+      - name: Normalize ALLURE_MATRIX_ENV on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $value = "${{ matrix.os }}-php-${{ matrix.php-version }}" -replace '\.', '_' -replace '\*', 'x'
+          "ALLURE_MATRIX_ENV=$value" >> $env:GITHUB_ENV
+          "ALLURE_TEST_DUMP_NAME=allure-results-$value" >> $env:GITHUB_ENV
 
       - name: Install dependencies
         run: composer update --prefer-dist --no-progress
@@ -95,18 +105,18 @@ jobs:
         shell: bash
 
       - name: Run unit tests
-        run: |
-          npx -y allure@3 run --config ./allurerc.mjs --rerun 2 --environment="${{ env.ALLURE_MATRIX_ENV }}" --dump="${{ env.ALLURE_TEST_DUMP_NAME }}-unit" -- \
+        run: >-
+          npx -y allure@3 run --config ./allurerc.mjs --rerun 2 --environment="${{ env.ALLURE_MATRIX_ENV }}" --dump="${{ env.ALLURE_TEST_DUMP_NAME }}-unit" --
           composer test-unit
 
       - name: Run samples
-        run: |
-          npx -y allure@3 run --config ./allurerc.mjs --rerun 2 --environment="${{ env.ALLURE_MATRIX_ENV }}" --dump="${{ env.ALLURE_TEST_DUMP_NAME }}-run-samples" -- \
+        run: >-
+          npx -y allure@3 run --config ./allurerc.mjs --rerun 2 --environment="${{ env.ALLURE_MATRIX_ENV }}" --dump="${{ env.ALLURE_TEST_DUMP_NAME }}-run-samples" --
           composer test-report-generate
 
       - name: Assert samples
-        run: |
-          npx -y allure@3 run --config ./allurerc.mjs --rerun 2 --environment="${{ env.ALLURE_MATRIX_ENV }}" --dump="${{ env.ALLURE_TEST_DUMP_NAME }}-assert-samples" -- \
+        run: >-
+          npx -y allure@3 run --config ./allurerc.mjs --rerun 2 --environment="${{ env.ALLURE_MATRIX_ENV }}" --dump="${{ env.ALLURE_TEST_DUMP_NAME }}-assert-samples" --
           composer test-report-check
 
       - name: Upload unit test dump
