@@ -16,6 +16,7 @@ use PHPUnit\Framework\AssertionFailedError;
 use Qameta\Allure\Allure;
 use Qameta\Allure\Allure as QametaAllure;
 use Qameta\Allure\Codeception\Internal\DefaultThreadDetector;
+use Qameta\Allure\Codeception\Internal\HookListeners;
 use Qameta\Allure\Codeception\Internal\SuiteInfo;
 use Qameta\Allure\Codeception\Internal\TestLifecycle;
 use Qameta\Allure\Codeception\Internal\TestLifecycleInterface;
@@ -25,9 +26,9 @@ use Qameta\Allure\Model\Status;
 use Qameta\Allure\Model\StatusDetails;
 use Qameta\Allure\Setup\LinkTemplate;
 use Qameta\Allure\Setup\LinkTemplateInterface;
+use Symfony\Component\EventDispatcher\EventDispatcher;
 use Throwable;
 
-use function array_reverse;
 use function class_exists;
 use function is_a;
 use function is_array;
@@ -38,25 +39,8 @@ use function trim;
 use const DIRECTORY_SEPARATOR;
 
 /**
- * Allure Codeception extension.
- *
- * Codeception has no per-hook Called/Failed events. Module hook phases are reported
- * as Allure fixtures by wrapping SUITE_BEFORE / SUITE_AFTER / TEST_BEFORE / TEST_AFTER
- * (invoking Module hooks from this extension and stopPropagation so the Module
- * subscriber does not double-run — required so `_beforeSuite` failures still emit
- * globals: SuiteManager dispatches SUITE_BEFORE outside its try/finally).
- *
- * Fixtures:
- * - `_beforeSuite` / `_afterSuite` → suite container (beforeClass folded into before)
- * - `_before` / `_after` → per-test container
- *
- * Cannot split Module vs @beforeClass with the extension alone.
- *
- * Not wrapped (no Codeception events): Cest `_before`/`_after`/`@before`/`@after`,
- * Unit setUp/tearDown, step hooks, Module `_failed`.
- *
- * Lifecycle: testStart creates/schedules the test but defers startTest until `_before`
- * succeeds (Prepared-after-hooks alignment with allure-phpunit).
+ * Reports Codeception's native module and class hook phases as Allure fixtures.
+ * Cest and PHPUnit instance hooks execute inside the test body.
  */
 final class AllureCodeception extends Extension
 {
@@ -68,20 +52,8 @@ final class AllureCodeception extends Extension
 
     protected static array $events = [
         Events::MODULE_INIT => 'moduleInit',
-        Events::SUITE_BEFORE => [
-            ['suiteBeforeHookPhase', 100],
-        ],
-        Events::SUITE_AFTER => [
-            ['suiteAfterHookStart', 200],
-            ['suiteAfterModuleWrap', 1],
-        ],
+        Events::SUITE_INIT => 'suiteInit',
         Events::TEST_START => 'testStart',
-        Events::TEST_BEFORE => [
-            ['testBeforeHookPhase', 100],
-        ],
-        Events::TEST_AFTER => [
-            ['testAfterHookPhase', 100],
-        ],
         Events::TEST_FAIL => 'testFail',
         Events::TEST_ERROR => 'testError',
         Events::TEST_INCOMPLETE => 'testIncomplete',
@@ -91,6 +63,8 @@ final class AllureCodeception extends Extension
         Events::STEP_BEFORE => 'stepBefore',
         Events::STEP_AFTER => 'stepAfter',
     ];
+
+    private ?HookListeners $hookListeners = null;
 
     private ?ThreadDetectorInterface $threadDetector = null;
 
@@ -190,155 +164,58 @@ final class AllureCodeception extends Extension
         }
     }
 
-    /**
-     * Wraps `_beforeSuite` (+ beforeClass) because SUITE_BEFORE throws abort SuiteManager
-     * before its try/finally — SUITE_AFTER never runs, so orphan flush cannot help.
-     *
-     * @psalm-suppress MissingDependency
-     */
-    public function suiteBeforeHookPhase(SuiteEvent $suiteEvent): void
+    public function suiteInit(SuiteEvent $event, string $eventName, EventDispatcher $dispatcher): void
     {
         /** @psalm-suppress InternalMethod */
-        $suiteName = $suiteEvent->getSuite()?->getName();
-        if (!isset($suiteName)) {
+        $suiteName = $event->getSuite()?->getName();
+        if ($suiteName === null) {
             return;
         }
 
-        $lifecycle = $this
-            ->getTestLifecycle()
-            ->switchToSuite(new SuiteInfo($suiteName))
-            ->ensureSuiteContainer()
-            ->startBeforeHookFixture('_beforeSuite');
+        $lifecycle = $this->getTestLifecycle()->switchToSuite(new SuiteInfo($suiteName));
+        $this->hookListeners = new HookListeners($dispatcher);
+        $fail = fn (Throwable $e): TestLifecycleInterface => $lifecycle->completeHookFixtureFailure(
+            $this->statusForHookThrowable($e),
+            $e->getMessage(),
+            $e->getTraceAsString(),
+        );
+        $suiteFailure = function (Throwable $e) use ($fail): void {
+            $fail($e);
+            // Codeception may abort without dispatching another suite event.
+            $this->finishSuite();
+        };
 
-        try {
-            $this->runBeforeClassMethods($suiteEvent);
-            foreach ($this->getModulesList() as $module) {
-                $module->_beforeSuite($suiteEvent->getSettings());
-            }
-            $lifecycle->completeHookFixtureSuccess();
-        } catch (Throwable $e) {
-            $lifecycle
-                ->completeHookFixtureFailure(
-                    $this->statusForHookThrowable($e),
-                    $e->getMessage(),
-                    $e->getTraceAsString(),
-                )
-                ->writeSuiteContainer()
-                ->resetSuite();
-            throw $e;
-        } finally {
-            $suiteEvent->stopPropagation();
-        }
+        $this->hookListeners->wrap(
+            Events::SUITE_BEFORE,
+            fn () => $lifecycle->ensureSuiteContainer()->startBeforeHookFixture('_beforeSuite'),
+            fn () => $lifecycle->completeHookFixtureSuccess(),
+            $suiteFailure,
+        );
+        $this->hookListeners->wrap(
+            Events::SUITE_AFTER,
+            fn () => $lifecycle->finalizePendingTest()->ensureSuiteContainer()->startAfterHookFixture('_afterSuite'),
+            fn () => $this->finishSuite(),
+            $suiteFailure,
+        );
+        $this->hookListeners->wrap(
+            Events::TEST_BEFORE,
+            fn () => $lifecycle->startBeforeHookFixture('_before'),
+            fn () => $lifecycle->completeHookFixtureSuccess()->startTest(),
+            $fail,
+        );
+        $this->hookListeners->wrap(
+            Events::TEST_AFTER,
+            fn () => $lifecycle->startAfterHookFixture('_after'),
+            fn () => $lifecycle->completeHookFixtureSuccess(),
+            $fail,
+        );
     }
 
-    public function suiteAfterHookStart(): void
+    private function finishSuite(): void
     {
-        // Module::_after may throw and skip TEST_END.
-        $this
-            ->getTestLifecycle()
-            ->flushActiveHookFixtureFailure(Status::broken())
-            ->finalizePendingTest()
-            ->ensureSuiteContainer()
-            ->startAfterHookFixture('_afterSuite');
-    }
-
-    /**
-     * Runs Module `_afterSuite` inside the active fixture and stops propagation so
-     * Module subscriber does not double-invoke. afterClass (prio 100) already ran.
-     */
-    public function suiteAfterModuleWrap(SuiteEvent $suiteEvent): void
-    {
-        $lifecycle = $this->getTestLifecycle();
-        try {
-            foreach (array_reverse($this->getModulesList()) as $module) {
-                $module->_afterSuite();
-            }
-            $lifecycle
-                ->completeHookFixtureSuccess()
-                ->writeSuiteContainer()
-                ->resetSuite();
-        } catch (Throwable $e) {
-            $lifecycle
-                ->completeHookFixtureFailure(
-                    $this->statusForHookThrowable($e),
-                    $e->getMessage(),
-                    $e->getTraceAsString(),
-                )
-                ->writeSuiteContainer()
-                ->resetSuite();
-            throw $e;
-        } finally {
-            $suiteEvent->stopPropagation();
-        }
-    }
-
-    /**
-     * Wraps Module `_after` so failures still emit fixture + global (low-prio stop
-     * would be skipped when Module throws; TEST_END would also be skipped).
-     *
-     * @psalm-suppress MissingDependency
-     */
-    public function testAfterHookPhase(TestEvent $testEvent): void
-    {
-        $lifecycle = $this
-            ->getTestLifecycle()
-            ->switchToTest($testEvent->getTest())
-            ->startAfterHookFixture('_after');
-
-        try {
-            foreach (array_reverse($this->getModulesList()) as $module) {
-                $module->_after($testEvent->getTest());
-                $module->_resetConfig();
-            }
-            $lifecycle->completeHookFixtureSuccess();
-        } catch (Throwable $e) {
-            $lifecycle->completeHookFixtureFailure(
-                $this->statusForHookThrowable($e),
-                $e->getMessage(),
-                $e->getTraceAsString(),
-            );
-            throw $e;
-        } finally {
-            $testEvent->stopPropagation();
-        }
-    }
-
-    /**
-     * @return list<\Codeception\Module>
-     */
-    private function getModulesList(): array
-    {
-        $modules = [];
-        foreach ($this->getCurrentModuleNames() as $name) {
-            $modules[] = $this->getModule($name);
-        }
-
-        return $modules;
-    }
-
-    /**
-     * Mirrors Codeception\Subscriber\BeforeAfterTest::beforeClass so it stays inside
-     * the `_beforeSuite` fixture when we stopPropagation on SUITE_BEFORE.
-     */
-    private function runBeforeClassMethods(SuiteEvent $suiteEvent): void
-    {
-        $suite = $suiteEvent->getSuite();
-        if ($suite === null) {
-            return;
-        }
-
-        foreach ($suite->getTests() as $test) {
-            $methods = $test->getMetadata()->getBeforeClassMethods();
-            $target = $test;
-            if ($test instanceof \Codeception\Test\TestCaseWrapper) {
-                $target = $test->getTestCase();
-            }
-            foreach ($methods as $method) {
-                if (is_callable([$target, $method])) {
-                    $target->{$method}();
-                }
-            }
-        }
+        $this->hookListeners?->restore();
+        $this->hookListeners = null;
+        $this->getTestLifecycle()->writeSuiteContainer()->resetSuite();
     }
 
     /**
@@ -353,39 +230,6 @@ final class AllureCodeception extends Extension
             ->create()
             ->updateTest();
         // startTest deferred until TEST_BEFORE succeeds (Prepared-after-hooks alignment).
-    }
-
-    /**
-     * Wraps Module `_before` using Extension module list. Required because
-     * suiteBeforeHookPhase stopPropagation skips Module::beforeSuite which would
-     * otherwise populate Module subscriber's module list for TEST_BEFORE.
-     *
-     * @psalm-suppress MissingDependency
-     */
-    public function testBeforeHookPhase(TestEvent $testEvent): void
-    {
-        $lifecycle = $this
-            ->getTestLifecycle()
-            ->switchToTest($testEvent->getTest())
-            ->startBeforeHookFixture('_before');
-
-        try {
-            foreach ($this->getModulesList() as $module) {
-                $module->_before($testEvent->getTest());
-            }
-            $lifecycle
-                ->completeHookFixtureSuccess()
-                ->startTest();
-        } catch (Throwable $e) {
-            $lifecycle->completeHookFixtureFailure(
-                $this->statusForHookThrowable($e),
-                $e->getMessage(),
-                $e->getTraceAsString(),
-            );
-            throw $e;
-        } finally {
-            $testEvent->stopPropagation();
-        }
     }
 
     private function getThreadDetector(): ThreadDetectorInterface
@@ -486,9 +330,7 @@ final class AllureCodeception extends Extension
         $this
             ->getTestLifecycle()
             ->switchToTest($testEvent->getTest())
-            ->updateTestResult()
-            ->attachReports()
-            ->stopTest();
+            ->finalizePendingTest();
     }
 
     /**

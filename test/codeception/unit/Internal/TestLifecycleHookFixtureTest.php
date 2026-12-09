@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Qameta\Allure\Codeception\Test\Unit\Internal;
 
 use Codeception\Test\Unit;
+use Codeception\Util\FileSystem;
 use Qameta\Allure\Allure;
 use Qameta\Allure\Codeception\AllureAdapter;
 use Qameta\Allure\Codeception\Internal\DefaultThreadDetector;
@@ -49,6 +50,7 @@ final class TestLifecycleHookFixtureTest extends Unit
     {
         Allure::reset();
         AllureAdapter::reset();
+        FileSystem::deleteDir($this->outputDirectory);
         parent::tearDown();
     }
 

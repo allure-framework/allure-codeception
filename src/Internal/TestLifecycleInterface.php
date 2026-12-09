@@ -84,7 +84,7 @@ interface TestLifecycleInterface
     ): TestLifecycleInterface;
 
     /**
-     * Writes the current test/container when TEST_END was skipped (e.g. `_after` threw).
+     * Writes the pending test, attachments and container at test end or during suite teardown.
      */
     public function finalizePendingTest(): TestLifecycleInterface;
 }

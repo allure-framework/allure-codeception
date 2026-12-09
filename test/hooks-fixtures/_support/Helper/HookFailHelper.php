@@ -5,20 +5,26 @@ declare(strict_types=1);
 namespace Qameta\Allure\Codeception\Test\Hooks\Helper;
 
 use Codeception\Module;
+use Codeception\Step;
 use Codeception\TestInterface;
+use Exception;
 use PHPUnit\Framework\Assert;
 use RuntimeException;
 
 /**
  * Module hooks controlled by ALLURE_HOOK_FAIL / ALLURE_HOOK_MODE env vars.
- *
- * Aggregate Module phase only — cannot split Module vs @beforeClass via extension.
  */
 final class HookFailHelper extends Module
 {
+    public static bool $suiteReady = false;
+
+    /** @var list<string> */
+    private array $stepHooks = [];
+
     // phpcs:disable PSR2.Methods.MethodDeclaration.Underscore
     public function _beforeSuite(array $settings = []): void
     {
+        self::$suiteReady = true;
         $this->maybeFail('_beforeSuite');
     }
 
@@ -29,12 +35,31 @@ final class HookFailHelper extends Module
 
     public function _before(TestInterface $test): void
     {
+        $this->stepHooks = [];
         $this->maybeFail('_before');
     }
 
     public function _after(TestInterface $test): void
     {
+        $metadata = $test->getMetadata();
+        $metadata->addReport('step hooks', implode(',', $this->stepHooks));
+        $metadata->addReport('test source', $metadata->getFilename());
         $this->maybeFail('_after');
+    }
+
+    public function _failed(TestInterface $test, Exception $fail): void
+    {
+        $test->getMetadata()->addReport('failure', $fail->getMessage());
+    }
+
+    public function _beforeStep(Step $step): void
+    {
+        $this->stepHooks[] = 'before ' . $step->getAction();
+    }
+
+    public function _afterStep(Step $step): void
+    {
+        $this->stepHooks[] = 'after ' . $step->getAction();
     }
     // phpcs:enable PSR2.Methods.MethodDeclaration.Underscore
 

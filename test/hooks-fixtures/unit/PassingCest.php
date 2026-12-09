@@ -4,19 +4,28 @@ declare(strict_types=1);
 
 namespace Qameta\Allure\Codeception\Test\Hooks;
 
+use Codeception\Attribute\Depends;
+use Codeception\Attribute\Prepare;
 use PHPUnit\Framework\Assert;
 
-/**
- * Minimal passing body used by hook-failure subprocess suites.
- *
- * Not covered by extension events (documented exclusion):
- * - Cest `_before` / `_after` / `@before` / `@after` (inside Cest::test())
- * - Unit setUp/tearDown (inside PHPUnit case)
- * - Step hooks / Module `_failed`
- */
 final class PassingCest
 {
+    private bool $prepared = false;
+
+    protected function prepare(): void
+    {
+        $this->prepared = true;
+    }
+
+    #[Prepare('prepare')]
     public function testPass(UnitTester $I): void
+    {
+        $I->comment('body');
+        Assert::assertTrue($this->prepared);
+    }
+
+    #[Depends('testPass')]
+    public function testDependent(): void
     {
         Assert::assertTrue(true);
     }

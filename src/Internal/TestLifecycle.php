@@ -15,8 +15,10 @@ use Qameta\Allure\AllureLifecycleInterface;
 use Qameta\Allure\Codeception\AllureAdapterInterface;
 use Qameta\Allure\Codeception\Setup\ThreadDetectorInterface;
 use Qameta\Allure\Io\DataSourceFactory;
+use Qameta\Allure\Model\ContainerResult;
 use Qameta\Allure\Model\EnvProvider;
 use Qameta\Allure\Model\FixtureResult;
+use Qameta\Allure\Model\GlobalErrorStatus;
 use Qameta\Allure\Model\ModelProviderChain;
 use Qameta\Allure\Model\Parameter;
 use Qameta\Allure\Model\ResultFactoryInterface;
@@ -107,7 +109,7 @@ final class TestLifecycle implements TestLifecycleInterface
     public function switchToTest(object $test): self
     {
         $thread = $this->threadDetector->getThread();
-        $this->lifecycle->switchThread($thread);
+        $this->lifecycle->switchThread($this->adapter->getActiveFixtureUuid() ?? $thread);
 
         $this->suiteHookContext = false;
         $this->currentTest = $this
@@ -139,6 +141,14 @@ final class TestLifecycle implements TestLifecycleInterface
 
         $testResult = $this->resultFactory->createTest();
         $this->lifecycle->scheduleTest($testResult, $containerResult->getUuid());
+
+        $suiteContainer = $this->adapter->getSuiteContainerId($this->getCurrentSuite()->getName());
+        if ($suiteContainer !== null) {
+            $this->lifecycle->updateContainer(
+                static fn (ContainerResult $suite) => $suite->addChildren($testResult),
+                $suiteContainer,
+            );
+        }
 
         $this->currentTestStart = new TestStartInfo(
             containerUuid: $containerResult->getUuid(),
@@ -230,6 +240,7 @@ final class TestLifecycle implements TestLifecycleInterface
             fn (TestResult $t) => $t
                 ->setStatus($status ?? $this->statusDetector->getStatus($error))
                 ->setStatusDetails($statusDetails ?? $this->statusDetector->getStatusDetails($error)),
+            $this->getCurrentTestStart()->getTestUuid(),
         );
 
         return $this;
@@ -240,6 +251,7 @@ final class TestLifecycle implements TestLifecycleInterface
     {
         $this->lifecycle->updateTest(
             fn (TestResult $t) => $t->setStatus(Status::passed()),
+            $this->getCurrentTestStart()->getTestUuid(),
         );
 
         return $this;
@@ -467,8 +479,7 @@ final class TestLifecycle implements TestLifecycleInterface
             static fn (FixtureResult $fixture) => $fixture->setStatus(Status::passed()),
             $uuid,
         );
-        $this->lifecycle->stopFixture($uuid);
-        $this->adapter->clearActiveFixture();
+        $this->stopHookFixture($uuid);
 
         return $this;
     }
@@ -499,16 +510,29 @@ final class TestLifecycle implements TestLifecycleInterface
             },
             $uuid,
         );
-        $this->lifecycle->stopFixture($uuid);
+        $this->stopHookFixture($uuid);
 
         if (!$this->adapter->hasEmittedHookGlobalError($uuid)) {
-            Allure::globalError($prefixed, $trace);
+            // Commons 2.5 writes global errors without a status field.
+            if (class_exists(GlobalErrorStatus::class)) {
+                $globalStatus = $status === Status::failed()
+                    ? GlobalErrorStatus::failed()
+                    : GlobalErrorStatus::broken();
+                Allure::globalError($prefixed, $trace, $globalStatus);
+            } else {
+                Allure::globalError($prefixed, $trace);
+            }
             $this->adapter->markHookGlobalErrorEmitted($uuid);
         }
 
-        $this->adapter->clearActiveFixture();
-
         return $this;
+    }
+
+    private function stopHookFixture(string $uuid): void
+    {
+        $this->lifecycle->stopFixture($uuid);
+        $this->adapter->clearActiveFixture();
+        $this->lifecycle->switchThread($this->threadDetector->getThread());
     }
 
     #[\Override]
@@ -556,8 +580,11 @@ final class TestLifecycle implements TestLifecycleInterface
             return $this;
         }
 
-        $this->updateTestResult();
-        $this->stopTest();
+        // Blocked tests and failed setups reach the outcome event without starting a body.
+        if (!$this->adapter->wasTestStarted($this->currentTestStart->getTestUuid())) {
+            $this->startTest();
+        }
+        $this->updateTestResult()->attachReports()->stopTest();
 
         return $this;
     }
@@ -572,6 +599,9 @@ final class TestLifecycle implements TestLifecycleInterface
             ->setName($hookName);
 
         $containerId = $this->resolveContainerId();
+        // Commons clears the active stack on fixture start/stop. Give the fixture its
+        // own stack so closing it restores the test and its attachment parent.
+        $this->lifecycle->switchThread($fixture->getUuid());
         if ($before) {
             $this->lifecycle->startBeforeFixture($fixture, $containerId);
         } else {
