@@ -12,9 +12,11 @@ use Codeception\Event\SuiteEvent;
 use Codeception\Event\TestEvent;
 use Codeception\Events;
 use Codeception\Exception\ConfigurationException;
+use PHPUnit\Framework\AssertionFailedError;
 use Qameta\Allure\Allure;
 use Qameta\Allure\Allure as QametaAllure;
 use Qameta\Allure\Codeception\Internal\DefaultThreadDetector;
+use Qameta\Allure\Codeception\Internal\HookListeners;
 use Qameta\Allure\Codeception\Internal\SuiteInfo;
 use Qameta\Allure\Codeception\Internal\TestLifecycle;
 use Qameta\Allure\Codeception\Internal\TestLifecycleInterface;
@@ -22,9 +24,10 @@ use Qameta\Allure\Codeception\Setup\ThreadDetectorInterface;
 use Qameta\Allure\Model\LinkType;
 use Qameta\Allure\Model\Status;
 use Qameta\Allure\Model\StatusDetails;
-use Qameta\Allure\Setup\DefaultStatusDetector;
 use Qameta\Allure\Setup\LinkTemplate;
 use Qameta\Allure\Setup\LinkTemplateInterface;
+use Symfony\Component\EventDispatcher\EventDispatcher;
+use Throwable;
 
 use function class_exists;
 use function is_a;
@@ -35,6 +38,10 @@ use function trim;
 
 use const DIRECTORY_SEPARATOR;
 
+/**
+ * Reports Codeception's native module and class hook phases as Allure fixtures.
+ * Cest and PHPUnit instance hooks execute inside the test body.
+ */
 final class AllureCodeception extends Extension
 {
     private const SETUP_HOOK_PARAMETER = 'setupHook';
@@ -45,8 +52,7 @@ final class AllureCodeception extends Extension
 
     protected static array $events = [
         Events::MODULE_INIT => 'moduleInit',
-        Events::SUITE_BEFORE => 'suiteBefore',
-        Events::SUITE_AFTER => 'suiteAfter',
+        Events::SUITE_INIT => 'suiteInit',
         Events::TEST_START => 'testStart',
         Events::TEST_FAIL => 'testFail',
         Events::TEST_ERROR => 'testError',
@@ -55,8 +61,10 @@ final class AllureCodeception extends Extension
         Events::TEST_SUCCESS => 'testSuccess',
         Events::TEST_END => 'testEnd',
         Events::STEP_BEFORE => 'stepBefore',
-        Events::STEP_AFTER => 'stepAfter'
+        Events::STEP_AFTER => 'stepAfter',
     ];
+
+    private ?HookListeners $hookListeners = null;
 
     private ?ThreadDetectorInterface $threadDetector = null;
 
@@ -86,6 +94,7 @@ final class AllureCodeception extends Extension
     private function reconfigure(): void
     {
         QametaAllure::reset();
+        AllureAdapter::reset();
         $this->testLifecycle = null;
         $this->threadDetector = null;
         QametaAllure::getLifecycleConfigurator()
@@ -155,27 +164,58 @@ final class AllureCodeception extends Extension
         }
     }
 
-    /**
-     * @psalm-suppress MissingDependency
-     */
-    public function suiteBefore(SuiteEvent $suiteEvent): void
+    public function suiteInit(SuiteEvent $event, string $eventName, EventDispatcher $dispatcher): void
     {
         /** @psalm-suppress InternalMethod */
-        $suiteName = $suiteEvent->getSuite()?->getName();
-        if (!isset($suiteName)) {
+        $suiteName = $event->getSuite()?->getName();
+        if ($suiteName === null) {
             return;
         }
 
-        $this
-            ->getTestLifecycle()
-            ->switchToSuite(new SuiteInfo($suiteName));
+        $lifecycle = $this->getTestLifecycle()->switchToSuite(new SuiteInfo($suiteName));
+        $this->hookListeners = new HookListeners($dispatcher);
+        $fail = fn (Throwable $e): TestLifecycleInterface => $lifecycle->completeHookFixtureFailure(
+            $this->statusForHookThrowable($e),
+            $e->getMessage(),
+            $e->getTraceAsString(),
+        );
+        $suiteFailure = function (Throwable $e) use ($fail): void {
+            $fail($e);
+            // Codeception may abort without dispatching another suite event.
+            $this->finishSuite();
+        };
+
+        $this->hookListeners->wrap(
+            Events::SUITE_BEFORE,
+            fn () => $lifecycle->ensureSuiteContainer()->startBeforeHookFixture('_beforeSuite'),
+            fn () => $lifecycle->completeHookFixtureSuccess(),
+            $suiteFailure,
+        );
+        $this->hookListeners->wrap(
+            Events::SUITE_AFTER,
+            fn () => $lifecycle->finalizePendingTest()->ensureSuiteContainer()->startAfterHookFixture('_afterSuite'),
+            fn () => $this->finishSuite(),
+            $suiteFailure,
+        );
+        $this->hookListeners->wrap(
+            Events::TEST_BEFORE,
+            fn () => $lifecycle->startBeforeHookFixture('_before'),
+            fn () => $lifecycle->completeHookFixtureSuccess()->startTest(),
+            $fail,
+        );
+        $this->hookListeners->wrap(
+            Events::TEST_AFTER,
+            fn () => $lifecycle->startAfterHookFixture('_after'),
+            fn () => $lifecycle->completeHookFixtureSuccess(),
+            $fail,
+        );
     }
 
-    public function suiteAfter(): void
+    private function finishSuite(): void
     {
-        $this
-            ->getTestLifecycle()
-            ->resetSuite();
+        $this->hookListeners?->restore();
+        $this->hookListeners = null;
+        $this->getTestLifecycle()->writeSuiteContainer()->resetSuite();
     }
 
     /**
@@ -188,8 +228,8 @@ final class AllureCodeception extends Extension
             ->getTestLifecycle()
             ->switchToTest($test)
             ->create()
-            ->updateTest()
-            ->startTest();
+            ->updateTest();
+        // startTest deferred until TEST_BEFORE succeeds (Prepared-after-hooks alignment).
     }
 
     private function getThreadDetector(): ThreadDetectorInterface
@@ -202,11 +242,18 @@ final class AllureCodeception extends Extension
      */
     public function testError(FailEvent $failEvent): void
     {
+        $error = $failEvent->getFail();
+        $status = $this->statusForHookThrowable($error);
         $this
             ->getTestLifecycle()
             ->switchToTest($failEvent->getTest())
+            ->completeOrphanHookFailure(
+                $status,
+                $error->getMessage(),
+                $error->getTraceAsString(),
+            )
             ->updateTestFailure(
-                $failEvent->getFail(),
+                $error,
                 Status::broken(),
             );
     }
@@ -220,8 +267,13 @@ final class AllureCodeception extends Extension
         $this
             ->getTestLifecycle()
             ->switchToTest($failEvent->getTest())
+            ->completeOrphanHookFailure(
+                Status::failed(),
+                $error->getMessage(),
+                $error->getTraceAsString(),
+            )
             ->updateTestFailure(
-                $failEvent->getFail(),
+                $error,
                 Status::failed(),
                 new StatusDetails(message: $error->getMessage(), trace: $error->getTraceAsString()),
             );
@@ -278,9 +330,7 @@ final class AllureCodeception extends Extension
         $this
             ->getTestLifecycle()
             ->switchToTest($testEvent->getTest())
-            ->updateTestResult()
-            ->attachReports()
-            ->stopTest();
+            ->finalizePendingTest();
     }
 
     /**
@@ -308,6 +358,13 @@ final class AllureCodeception extends Extension
             ->stopStep();
     }
 
+    private function statusForHookThrowable(Throwable $error): Status
+    {
+        return $error instanceof AssertionFailedError
+            ? Status::failed()
+            : Status::broken();
+    }
+
     private function getTestLifecycle(): TestLifecycleInterface
     {
         return $this->testLifecycle ??= new TestLifecycle(
@@ -318,6 +375,7 @@ final class AllureCodeception extends Extension
             threadDetector: $this->getThreadDetector(),
             linkTemplates: Allure::getConfig()->getLinkTemplates(),
             env: $_ENV,
+            adapter: AllureAdapter::getInstance(),
         );
     }
 }
