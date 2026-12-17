@@ -39,7 +39,6 @@ final class TestLifecycleHookFixtureTest extends Unit
     {
         parent::setUp();
         Allure::reset();
-        AllureAdapter::reset();
         $this->outputDirectory = sys_get_temp_dir() . '/allure-codeception-hook-' . uniqid('', true);
         mkdir($this->outputDirectory);
         Allure::getLifecycleConfigurator()->setOutputDirectory($this->outputDirectory);
@@ -49,7 +48,6 @@ final class TestLifecycleHookFixtureTest extends Unit
     protected function tearDown(): void
     {
         Allure::reset();
-        AllureAdapter::reset();
         FileSystem::deleteDir($this->outputDirectory);
         parent::tearDown();
     }
@@ -94,12 +92,7 @@ final class TestLifecycleHookFixtureTest extends Unit
             ->create()
             ->startBeforeHookFixture('_before');
 
-        $adapter = AllureAdapter::getInstance();
-        $uuid = $adapter->getActiveFixtureUuid();
-        self::assertNotNull($uuid);
-
         $lifecycle->completeHookFixtureFailure(Status::broken(), 'once', 't');
-        $adapter->setActiveFixture($uuid, '_before');
         $lifecycle->completeHookFixtureFailure(Status::broken(), 'twice', 't');
 
         $globals = $this->readGlobalErrors();
@@ -134,7 +127,6 @@ final class TestLifecycleHookFixtureTest extends Unit
             threadDetector: new DefaultThreadDetector(),
             linkTemplates: Allure::getConfig()->getLinkTemplates(),
             env: [],
-            adapter: AllureAdapter::getInstance(),
         );
     }
 

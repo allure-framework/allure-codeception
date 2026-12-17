@@ -12,7 +12,6 @@ use Codeception\Test\TestCaseWrapper;
 use Codeception\TestInterface;
 use Qameta\Allure\Allure;
 use Qameta\Allure\AllureLifecycleInterface;
-use Qameta\Allure\Codeception\AllureAdapterInterface;
 use Qameta\Allure\Codeception\Setup\ThreadDetectorInterface;
 use Qameta\Allure\Io\DataSourceFactory;
 use Qameta\Allure\Model\ContainerResult;
@@ -49,6 +48,8 @@ final class TestLifecycle implements TestLifecycleInterface
 
     private bool $suiteHookContext = false;
 
+    private LifecycleHookState $hookState;
+
     /**
      * @psalm-var WeakMap<Step, StepStartInfo>
      */
@@ -62,10 +63,10 @@ final class TestLifecycle implements TestLifecycleInterface
         private ThreadDetectorInterface $threadDetector,
         private LinkTemplateCollectionInterface $linkTemplates,
         private array $env,
-        private AllureAdapterInterface $adapter,
     ) {
         /** @psalm-var WeakMap<Step, StepStartInfo> $this->stepStarts */
         $this->stepStarts = new WeakMap();
+        $this->hookState = new LifecycleHookState();
     }
 
     public function getCurrentSuite(): SuiteInfo
@@ -109,7 +110,7 @@ final class TestLifecycle implements TestLifecycleInterface
     public function switchToTest(object $test): self
     {
         $thread = $this->threadDetector->getThread();
-        $this->lifecycle->switchThread($this->adapter->getActiveFixtureUuid() ?? $thread);
+        $this->lifecycle->switchThread($this->hookState->getActiveFixtureUuid() ?? $thread);
 
         $this->suiteHookContext = false;
         $this->currentTest = $this
@@ -142,7 +143,7 @@ final class TestLifecycle implements TestLifecycleInterface
         $testResult = $this->resultFactory->createTest();
         $this->lifecycle->scheduleTest($testResult, $containerResult->getUuid());
 
-        $suiteContainer = $this->adapter->getSuiteContainerId($this->getCurrentSuite()->getName());
+        $suiteContainer = $this->hookState->getSuiteContainerId($this->getCurrentSuite()->getName());
         if ($suiteContainer !== null) {
             $this->lifecycle->updateContainer(
                 static fn (ContainerResult $suite) => $suite->addChildren($testResult),
@@ -154,7 +155,7 @@ final class TestLifecycle implements TestLifecycleInterface
             containerUuid: $containerResult->getUuid(),
             testUuid: $testResult->getUuid(),
         );
-        $this->adapter->clearTestStarted($testResult->getUuid());
+        $this->hookState->clearTestStarted($testResult->getUuid());
 
         return $this;
     }
@@ -201,7 +202,7 @@ final class TestLifecycle implements TestLifecycleInterface
     {
         $testUuid = $this->getCurrentTestStart()->getTestUuid();
         $this->lifecycle->startTest($testUuid);
-        $this->adapter->markTestStarted($testUuid);
+        $this->hookState->markTestStarted($testUuid);
 
         return $this;
     }
@@ -223,7 +224,7 @@ final class TestLifecycle implements TestLifecycleInterface
             ->stopContainer($containerUuid);
         $this->lifecycle->writeContainer($containerUuid);
 
-        $this->adapter->clearTestStarted($testUuid);
+        $this->hookState->clearTestStarted($testUuid);
         $this->currentTest = null;
         $this->currentTestStart = null;
 
@@ -422,13 +423,13 @@ final class TestLifecycle implements TestLifecycleInterface
         $suite = $this->getCurrentSuite();
         $this->suiteHookContext = true;
 
-        if ($this->adapter->getSuiteContainerId($suite->getName()) !== null) {
+        if ($this->hookState->getSuiteContainerId($suite->getName()) !== null) {
             return $this;
         }
 
         $containerResult = $this->resultFactory->createContainer();
         $this->lifecycle->startContainer($containerResult);
-        $this->adapter->registerSuiteContainer($suite->getName(), $containerResult->getUuid());
+        $this->hookState->registerSuiteContainer($suite->getName(), $containerResult->getUuid());
 
         return $this;
     }
@@ -441,7 +442,7 @@ final class TestLifecycle implements TestLifecycleInterface
             return $this;
         }
 
-        $containerId = $this->adapter->getSuiteContainerId($suite->getName());
+        $containerId = $this->hookState->getSuiteContainerId($suite->getName());
         if ($containerId === null) {
             return $this;
         }
@@ -449,7 +450,7 @@ final class TestLifecycle implements TestLifecycleInterface
         $this->completeHookFixtureSuccess();
         $this->lifecycle->stopContainer($containerId);
         $this->lifecycle->writeContainer($containerId);
-        $this->adapter->clearSuiteContainer($suite->getName());
+        $this->hookState->clearSuiteContainer($suite->getName());
         $this->suiteHookContext = false;
 
         return $this;
@@ -470,7 +471,7 @@ final class TestLifecycle implements TestLifecycleInterface
     #[\Override]
     public function completeHookFixtureSuccess(): self
     {
-        $uuid = $this->adapter->getActiveFixtureUuid();
+        $uuid = $this->hookState->getActiveFixtureUuid();
         if ($uuid === null) {
             return $this;
         }
@@ -490,8 +491,8 @@ final class TestLifecycle implements TestLifecycleInterface
         ?string $message = null,
         ?string $trace = null,
     ): self {
-        $uuid = $this->adapter->getActiveFixtureUuid();
-        $hookName = $this->adapter->getActiveHookName() ?? 'hook';
+        $uuid = $this->hookState->getActiveFixtureUuid();
+        $hookName = $this->hookState->getActiveHookName() ?? 'hook';
         if ($uuid === null) {
             return $this;
         }
@@ -512,18 +513,21 @@ final class TestLifecycle implements TestLifecycleInterface
         );
         $this->stopHookFixture($uuid);
 
-        if (!$this->adapter->hasEmittedHookGlobalError($uuid)) {
-            // Commons 2.5 writes global errors without a status field.
-            if (class_exists(GlobalErrorStatus::class)) {
-                $globalStatus = $status === Status::failed()
-                    ? GlobalErrorStatus::failed()
-                    : GlobalErrorStatus::broken();
-                Allure::globalError($prefixed, $trace, $globalStatus);
-            } else {
-                Allure::globalError($prefixed, $trace);
-            }
-            $this->adapter->markHookGlobalErrorEmitted($uuid);
-        }
+        $globalStatus = $status === Status::failed()
+            ? GlobalErrorStatus::failed()
+            : GlobalErrorStatus::broken();
+
+        $globalError = $this->resultFactory
+            ->createGlobalError()
+            ->setStatus($globalStatus)
+            ->setMessage($prefixed)
+            ->setTrace($trace);
+
+        $globals = $this->resultFactory
+            ->createGlobals()
+            ->addError($globalError);
+
+        $this->lifecycle->addGlobals($globals);
 
         return $this;
     }
@@ -531,7 +535,7 @@ final class TestLifecycle implements TestLifecycleInterface
     private function stopHookFixture(string $uuid): void
     {
         $this->lifecycle->stopFixture($uuid);
-        $this->adapter->clearActiveFixture();
+        $this->hookState->clearActiveFixture();
         $this->lifecycle->switchThread($this->threadDetector->getThread());
     }
 
@@ -545,26 +549,11 @@ final class TestLifecycle implements TestLifecycleInterface
             return $this;
         }
 
-        if ($this->adapter->getActiveFixtureUuid() === null) {
+        if ($this->hookState->getActiveFixtureUuid() === null) {
             return $this;
         }
 
-        if ($this->adapter->wasTestStarted($this->getCurrentTestStart()->getTestUuid())) {
-            return $this;
-        }
-
-        $this->completeHookFixtureFailure($status, $message, $trace);
-
-        return $this;
-    }
-
-    #[\Override]
-    public function flushActiveHookFixtureFailure(
-        Status $status,
-        ?string $message = null,
-        ?string $trace = null,
-    ): self {
-        if ($this->adapter->getActiveFixtureUuid() === null) {
+        if ($this->hookState->wasTestStarted($this->getCurrentTestStart()->getTestUuid())) {
             return $this;
         }
 
@@ -581,7 +570,7 @@ final class TestLifecycle implements TestLifecycleInterface
         }
 
         // Blocked tests and failed setups reach the outcome event without starting a body.
-        if (!$this->adapter->wasTestStarted($this->currentTestStart->getTestUuid())) {
+        if (!$this->hookState->wasTestStarted($this->currentTestStart->getTestUuid())) {
             $this->startTest();
         }
         $this->updateTestResult()->attachReports()->stopTest();
@@ -608,7 +597,7 @@ final class TestLifecycle implements TestLifecycleInterface
             $this->lifecycle->startAfterFixture($fixture, $containerId);
         }
 
-        $this->adapter->setActiveFixture($fixture->getUuid(), $hookName);
+        $this->hookState->setActiveFixture($fixture->getUuid(), $hookName);
 
         return $this;
     }
@@ -618,7 +607,7 @@ final class TestLifecycle implements TestLifecycleInterface
         if ($this->suiteHookContext) {
             $suite = $this->getCurrentSuite();
 
-            return $this->adapter->getSuiteContainerId($suite->getName())
+            return $this->hookState->getSuiteContainerId($suite->getName())
                 ?? throw new RuntimeException("Suite container is not set for {$suite->getName()}");
         }
 

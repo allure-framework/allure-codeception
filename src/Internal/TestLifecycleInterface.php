@@ -74,16 +74,6 @@ interface TestLifecycleInterface
     ): TestLifecycleInterface;
 
     /**
-     * Completes a still-active after-hook fixture (e.g. Module::_after threw and
-     * TEST_END was skipped) before suite teardown.
-     */
-    public function flushActiveHookFixtureFailure(
-        Status $status,
-        ?string $message = null,
-        ?string $trace = null,
-    ): TestLifecycleInterface;
-
-    /**
      * Writes the pending test, attachments and container at test end or during suite teardown.
      */
     public function finalizePendingTest(): TestLifecycleInterface;

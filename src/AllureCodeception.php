@@ -94,7 +94,6 @@ final class AllureCodeception extends Extension
     private function reconfigure(): void
     {
         QametaAllure::reset();
-        AllureAdapter::reset();
         $this->testLifecycle = null;
         $this->threadDetector = null;
         QametaAllure::getLifecycleConfigurator()
@@ -375,7 +374,6 @@ final class AllureCodeception extends Extension
             threadDetector: $this->getThreadDetector(),
             linkTemplates: Allure::getConfig()->getLinkTemplates(),
             env: $_ENV,
-            adapter: AllureAdapter::getInstance(),
         );
     }
 }
